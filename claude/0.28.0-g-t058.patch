@@ -41,6 +41,7 @@ index 1b192f1..6aed6bb 100644
  
  from core import papel
 @@ -242,9 +261,99 @@ def _pantalla(r: comun.Reporte) -> None:
+         r.cierto("1:11.5" in previa["nota"],
                   "y dice a qué escala quedó: llenar la hoja no es excusa para esconderlo")
          r.casi(previa["escala"], 1.0, "y sale a tamaño real en su propio papel", 1e-6)
          pagina.evaluate("() => { const c = document.querySelector('.previa-imp'); c && c.remove(); }")

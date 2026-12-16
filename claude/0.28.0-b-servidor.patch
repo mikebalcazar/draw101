@@ -2,7 +2,8 @@ diff --git a/server.py b/server.py
 index 5659146..d792163 100644
 --- a/server.py
 +++ b/server.py
-@@ -2067,10 +2067,51 @@ def rayado_previa(entrada: PreviaRayado):
+@@ -2066,12 +2066,53 @@ def rayado_previa(entrada: PreviaRayado):
+     with S.candado:
          lineas = mod_rayado.rayas(entrada.rutas, patron, entrada.escala, entrada.angulo,
                                    S.doc.mm_por_unidad())
      return _json({"lineas": lineas, "poligonos": [], "solido": False})
@@ -52,3 +53,6 @@ index 5659146..d792163 100644
  class NuevaEntidad(BaseModel):
      entidad: dict
      accion: str = "Dibujar"
+ 
+ 
+ @app.post("/api/entidad")
