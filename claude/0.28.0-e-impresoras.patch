@@ -2,7 +2,8 @@ diff --git a/electron/main.js b/electron/main.js
 index f204f57..96b5eec 100644
 --- a/electron/main.js
 +++ b/electron/main.js
-@@ -485,10 +485,58 @@ ipcMain.handle("imprimir-html", async (_e, html, opciones) => {
+@@ -484,12 +484,60 @@ ipcMain.handle("imprimir-html", async (_e, html, opciones) => {
+   } finally {
      if (!oculta.isDestroyed()) oculta.destroy();
      try { fs.unlinkSync(ruta); } catch (_) { /* nada */ }
    }
@@ -61,11 +62,13 @@ index f204f57..96b5eec 100644
  /* Ninguno de estos avienta: contestan por qué no se pudo. Si la nube falla, se
   * sigue dibujando y guardando en la máquina, que es lo que importa. */
  ipcMain.handle("nube-indice-ya", () => nube.indiceYa());
+ ipcMain.handle("nube-indice-bajar", () => nube.bajarIndice());
 diff --git a/electron/preload.js b/electron/preload.js
 index 74de829..0ecca35 100644
 --- a/electron/preload.js
 +++ b/electron/preload.js
-@@ -16,10 +16,11 @@ contextBridge.exposeInMainWorld("t101", {
+@@ -15,12 +15,13 @@ contextBridge.exposeInMainWorld("t101", {
+     try { return webUtils.getPathForFile(archivo) || ""; } catch (_) { return ""; }
    },
    abrirArchivo: (ruta) => ipcRenderer.invoke("abrir-con-sistema", ruta),
    imprimirPDF: (ruta, opciones) => ipcRenderer.invoke("imprimir-pdf", ruta, opciones),
@@ -77,11 +80,13 @@ index 74de829..0ecca35 100644
    // Bajar un archivo con la red de Chromium (proceso principal: sin CORS y con
    // los certificados de Windows). Devuelve la ruta donde quedó.
    bajar: (url, nombre, alAvanzar) => {
+     if (alAvanzar) ipcRenderer.on("bajar-avance", (_e, a) => alAvanzar(a));
 diff --git a/ui/papel.js b/ui/papel.js
 index 2e3e019..7e51822 100644
 --- a/ui/papel.js
 +++ b/ui/papel.js
-@@ -1019,39 +1019,74 @@ Comandos.registrar({
+@@ -1018,41 +1018,76 @@ Comandos.registrar({
+  * imprime directo a ella; el cuadro de Windows queda como opción para cuando
   * hay que tocar bandeja, dúplex o tamaño de papel.
   *
   * Por qué se recuerda la última: en un taller la impresora es siempre la
@@ -165,7 +170,9 @@ index 2e3e019..7e51822 100644
          opciones: [["HOJA", "Como la hoja"], ...Object.entries(PAPELES).map(([k, p]) => [k, p.et])],
          pista: "Centrado en el papel (no en los márgenes). Si la hoja es más grande, se reduce para que quepa." },
        { clave: "copias", etiqueta: "Copias", tipo: "numero", valor: 1 },
-@@ -1231,10 +1266,25 @@ Papel.imprimirEn = async function (elegido, indices, yaHechas = null) {
+       { clave: "color", etiqueta: "A color", tipo: "casilla", valor: true },
+@@ -1230,12 +1265,27 @@ Papel.imprimirEn = async function (elegido, indices, yaHechas = null) {
+       const h = await api(`/api/papel/${i}`);
        const svg = await (await fetch(`/api/papel/${i}/svg`)).text();
        hojas.push({ ancho: h.ancho, alto: h.alto, svg });
      }
@@ -191,7 +198,9 @@ index 2e3e019..7e51822 100644
        anchoMM: c.papelAncho, altoMM: c.papelAlto, horizontal: c.horizontal,
      });
      if (fallo === "cancelado") return Comandos.eco("Impresión cancelada.");
-@@ -1316,21 +1366,30 @@ Papel.imprimirVentanaDelModelo = async function () {
+     if (fallo) return avisar("No se pudo imprimir: " + fallo, true, 9000);
+@@ -1315,23 +1365,32 @@ Papel.imprimirVentanaDelModelo = async function () {
+ 
    // 1 · El cuadro: hoja e impresora. LA HOJA ES EL PAPEL aquí, así que no hay
    //     dos tamaños que puedan contradecirse como en una hoja de verdad (donde
    //     se puede dibujar un A1 y mandarlo a un papel carta).
@@ -223,3 +232,5 @@ index 2e3e019..7e51822 100644
      aceptar: en ? "Draw the window" : "Trazar la ventana",
    });
    if (!v) return Comandos.eco(en ? "Cancelled." : "Cancelado.");
+ 
+   const formato = v.formato;
