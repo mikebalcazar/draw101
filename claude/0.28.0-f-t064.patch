@@ -1,0 +1,391 @@
+diff --git a/pruebas/t064_contorno_del_rayado.py b/pruebas/t064_contorno_del_rayado.py
+new file mode 100644
+index 0000000..747c8de
+--- /dev/null
++++ b/pruebas/t064_contorno_del_rayado.py
+@@ -0,0 +1,385 @@
++"""t064 · El contorno del rayado  ·  0.28.0
++
++Mike, 15-dic-2026: «cuando hago hatch, quiero poder marcar el área con un grupo
++de líneas, solo dar click dentro del área creada por las líneas, o usar una
++polilinea cerrada».
++
++LO QUE HABÍA ESCRITO EN CONTRA. `ui/dibujar.js` decía, como decisión tomada:
++«Se raya eligiendo el contorno, no picando dentro. Detectar el contorno a partir
++de un clic interior exige rastrear islas y aristas sueltas, y en un plano de obra
++medio dibujado eso falla más de lo que acierta». La preocupación era real. Lo que
++hacía fallar era rellenar de más cuando el área no cerraba, y eso aquí no puede
++pasar: cuando no cierra NO se raya, se dice dónde está el hueco. Lo escogió Mike
++con botones, sabiendo que rayar no modifica el dibujo y que por eso se habrían
++podido cerrar los huecos solos.
++
++LO QUE SE MIDE AQUÍ Y NO SE VE:
++
++  · QUE LAS LÍNEAS PASADAS DEN EL CONTORNO LIMPIO. Nadie dibuja cuatro líneas
++    que se tocan justo en la punta: se pasan dos centímetros y se recortan
++    después, o nunca. El contorno tiene que ser el cuadro de adentro, de cuatro
++    vértices, sin las colas. Es el caso de verdad, no el de laboratorio.
++
++  · QUE EL ARCO SIGA SIENDO ARCO. Para encontrar la cara, un arco se parte en
++    cuerdas; si el contorno se guardara así, una puerta redondeada quedaría
++    rayada como cuadrada y con cien vértices en vez de dos. Aquí se compara el
++    área del contorno contra el área EXACTA calculada a mano: si el arco se
++    hubiera aplanado, el área no cuadra.
++
++  · QUE EL BULGE ESTÉ BIEN. No basta que haya bulge: tiene que valer
++    tan(barrido/4), que es lo que el DXF entiende. Un bulge de más abomba el
++    contorno hacia afuera y el rayado se sale de las paredes.
++
++  · QUE UN HUECO SE REPORTE DONDE ESTÁ, no «no se pudo». Si el programa dice
++    nada más que falló, el usuario se queda buscando a ojo en un plano de veinte
++    mil piezas.
++
++  · QUE PICAR AFUERA NO SE CONFUNDA CON UN HUECO. Un cuadrado perfecto picado
++    por fuera no tiene ningún hueco; decir «no cierra» mandaría a buscar algo
++    que no existe. Son dos respuestas distintas a propósito, y se midió que lo
++    sean.
++
++VERIFICADA ROMPIENDO EL CÓDIGO, una rotura a la vez. 13 roturas, 13 fallos:
++
++  · que `islas_dentro` no encuentre nada ....................... 3 fallos
++  · el bulge siempre 0, o sea el arco aplanado ................. 2 fallos
++  · el bulge con tan(barrido/2) en vez de /4 ................... 4 fallos
++  · no decir dónde está el hueco (sueltas vacío) ............... 2 fallos
++  · que picar afuera conteste «no cierra» ...................... 1 fallo
++  · no partir los segmentos en sus cruces ...................... 4 fallos
++  · quitar la rotación que vuelve a juntar el arco del ciclo ... 3 fallos
++  · quitar el arranque fijo del anillo ......................... 1 fallo
++  · marcar TODAS las rutas del DXF como contorno externo ...... 2 fallos
++  · quitar el estilo de isla «anidado» del DXF ................. 1 fallo
++  · escribir al DXF sólo la ruta de afuera, sin islas ......... 2 fallos
++  · rayar de todos modos aunque el área no cierre ............. 2 fallos
++  · no marcar el hueco con una cruz en la pantalla ............. 1 fallo
++
++  Esa de «quitar el estilo anidado» falla UNA vez y no dos a propósito:
++  con relleno sólido no se llama a `set_pattern_fill`, que es justo quien
++  pisaba el estilo, así que ahí se queda bien solo. El conteo de fallos
++  dice dónde estaba el problema de verdad.
++
++  La de «no partir en los cruces» es la que más dice: sin eso, el caso de
++  las líneas pasadas —el único que pasa de verdad en un plano— deja de
++  funcionar, y es justo lo que esta prueba existe para cuidar.
++"""
++
++from __future__ import annotations
++
++import json
++import math
++import time
++import urllib.request
++
++from core import contorno, entidades as E, rayado
++from core.documento import Documento
++
++from pruebas import comun, navegador
++
++DESCRIPCION = "el contorno del rayado: líneas sueltas, clic adentro, islas y arcos"
++
++
++def _doc(lineas=(), arcos=()):
++    d = Documento()
++    hechas = []
++    for a, b in lineas:
++        hechas.append(d.agregar(E.Linea(p1=[a[0], a[1], 0], p2=[b[0], b[1], 0])))
++    for c, r_, a0, a1 in arcos:
++        hechas.append(d.agregar(E.Arco(centro=[c[0], c[1], 0], radio=r_, ang_ini=a0, ang_fin=a1)))
++    return d, hechas
++
++
++def _area_util(res) -> float:
++    """El área que de verdad se raya: el anillo menos sus islas, teselando la
++    ruta igual que lo hace `core/rayado.py` al pintar."""
++    pols = [rayado._teselar(r) for r in res["rutas"]]
++    return abs(contorno.area(pols[0])) - sum(abs(contorno.area(p)) for p in pols[1:])
++
++
++CUADRO_JUSTO = [([0, 0], [20, 0]), ([20, 0], [20, 20]), ([20, 20], [0, 20]), ([0, 20], [0, 0])]
++CUADRO_PASADO = [([-2, 0], [22, 0]), ([20, -2], [20, 22]), ([22, 20], [-2, 20]), ([0, 22], [0, -2])]
++COLUMNA = [([8, 8], [12, 8]), ([12, 8], [12, 12]), ([12, 12], [8, 12]), ([8, 12], [8, 8])]
++
++
++# --------------------------------------------------------------------------- #
++# La pantalla: el comando tal como lo va a usar Mike                           #
++# --------------------------------------------------------------------------- #
++
++def _entidad(base: str, id_: str) -> dict:
++    with urllib.request.urlopen(base + f"/api/entidad/{id_}", timeout=5) as f:
++        return json.loads(f.read().decode("utf-8"))
++
++
++def _de_tipo(base, tipo) -> list[dict]:
++    ids = sorted({x["id"] for x in navegador.trazos(base)}, key=lambda s: int(s[1:]))
++    return [e for e in (_entidad(base, i) for i in ids) if e.get("tipo") == tipo]
++
++
++def _cmd(pagina, *textos):
++    for x in textos:
++        pagina.click("#cmd")
++        pagina.keyboard.press("Control+A")
++        pagina.keyboard.press("Backspace")
++        pagina.type("#cmd", x, delay=10)
++        pagina.keyboard.press("Enter")
++        pagina.wait_for_timeout(250)
++
++
++def _clic(pagina, p) -> None:
++    x, y = pagina.evaluate("""(q) => {
++        const [x, y] = aPX(q[0], q[1]);
++        const caja = document.querySelector('#lienzo').getBoundingClientRect();
++        return [caja.left + x, caja.top + y];
++    }""", list(p))
++    pagina.mouse.move(x, y)
++    pagina.wait_for_timeout(80)
++    pagina.mouse.click(x, y)
++    pagina.wait_for_timeout(500)
++
++
++def _dicho(pagina) -> str:
++    return pagina.evaluate("""() => {
++        const c = document.querySelector('#cmd-historial');
++        return [...c.querySelectorAll('.eco')].slice(-4).map((e) => e.textContent).join(' | ');
++    }""")
++
++
++# Las líneas se PASAN de las esquinas, como se dibuja a mano.
++LINEAS_CUARTO = [[[-20, 0], [220, 0]], [[200, -20], [200, 220]],
++                 [[220, 200], [-20, 200]], [[0, 220], [0, -20]]]
++LINEAS_COLUMNA = [[[80, 80], [120, 80]], [[120, 80], [120, 120]],
++                  [[120, 120], [80, 120]], [[80, 120], [80, 80]]]
++
++
++def _pantalla(r: comun.Reporte) -> None:
++    """Lo que el motor no puede medir: que el clic llegue hasta el servidor, que
++    el rayado se cree con sus dos rutas, y que un hueco se marque en la pantalla
++    en vez de rayar de más."""
++    with navegador.programa() as (pagina, base):
++        navegador.cerrar_inicio(pagina)
++        pagina.evaluate("""() => {
++            estado.prefs.osnap = false; estado.prefs.ortho = false;
++            estado.prefs.snap_rejilla = false; estado.prefs.dinamica = false;
++            encuadrarCaja(-60, -60, 320, 320);
++        }""")
++        pagina.wait_for_timeout(200)
++        pagina.evaluate("""async (ls) => {
++            await post('/api/operacion', {accion: 'poner',
++                agregar: ls.map((l) => ({tipo: 'linea', p1: l[0], p2: l[1]}))});
++            await recargarTrazos();
++        }""", LINEAS_CUARTO + LINEAS_COLUMNA)
++        pagina.wait_for_timeout(300)
++        r.exige(len(_de_tipo(base, "linea")) == 8,
++                "el dibujo de partida: un cuarto de cuatro líneas pasadas y una columna")
++
++        # 1 · picar dentro del cuarto, y confirmar el patrón en la galería con
++        #     Enter, que es el camino de verdad.
++        #
++        #     El patrón NO se puede pasar escrito en la misma línea («RAYADO
++        #     ANSI31»): desde la 0.26.0 el espacio en la línea de comandos ya
++        #     corre el comando, así que lo que va después se lo come la pregunta
++        #     siguiente. Se vio aquí el 15-dic: llegaba «Didn't understand
++        #     ANSI31» desde la pregunta del punto.
++        _cmd(pagina, "RAYADO")
++        _clic(pagina, [30, 30])
++        pagina.wait_for_timeout(500)
++        pagina.keyboard.press("Enter")          # confirma el patrón de la galería
++        pagina.wait_for_timeout(700)
++
++        rayados = _de_tipo(base, "rayado")
++        dicho = _dicho(pagina)
++        r.cierto(len(rayados) == 1, "picar dentro del cuarto crea el rayado", dicho)
++        if rayados:
++            r.igual(len(rayados[0]["rutas"]), 2,
++                    "con dos rutas: el cuarto y la columna como hueco")
++            afuera = rayados[0]["rutas"][0]
++            r.cierto(len(afuera) == 4,
++                     "y el contorno es el cuadro de adentro, sin las colas de las líneas",
++                     str([[round(v, 1) for v in q] for q in afuera]))
++            xs = sorted({round(q[0], 6) for q in afuera})
++            ys = sorted({round(q[1], 6) for q in afuera})
++            r.igual([xs, ys], [[0.0, 200.0], [0.0, 200.0]],
++                    "pegado a las paredes y no a donde terminan las líneas")
++
++        # 2 · un hueco de verdad: se quita un lado y se vuelve a picar.
++        pagina.evaluate("""async () => {
++            const ids = estado.trazos.filter((t) => t.clase === 'linea').map((t) => t.id);
++            await post('/api/operacion', {accion: 'poner', quitar: [ids[3]]});
++            await recargarTrazos();
++        }""")
++        pagina.wait_for_timeout(300)
++        _cmd(pagina, "RAYADO")
++        _clic(pagina, [30, 30])
++        pagina.wait_for_timeout(700)
++
++        dicho = _dicho(pagina)
++        r.cierto(len(_de_tipo(base, "rayado")) == 1,
++                 "con el cuarto abierto NO se raya: sigue habiendo un solo rayado, el de "
++                 "antes", dicho)
++        r.cierto("no cierran" in dicho.lower(),
++                 "y se dice que las líneas no cierran", dicho)
++        marcas = pagina.evaluate(
++            "() => ((estado.hule && estado.hule.partes) || [])"
++            ".filter((p) => p.tipo === 'marca').length")
++        r.cierto(marcas >= 2,
++                 "con el hueco marcado con una cruz en la pantalla, no sólo dicho en la "
++                 "consola: en un plano grande unas coordenadas no se encuentran a ojo",
++                 f"{marcas} marca(s)")
++
++
++def correr(r: comun.Reporte) -> None:
++    # -- 1 · el caso de verdad: líneas que se pasan -------------------------- #
++    d, _ = _doc(CUADRO_PASADO)
++    res = contorno.de_punto(d, [5, 5])
++    r.cierto("rutas" in res, "con las líneas pasadas sí encuentra el área",
++             str(res.get("error")))
++    if "rutas" in res:
++        r.igual(len(res["rutas"][0]), 4,
++                "y el contorno es el cuadro de adentro, de cuatro vértices, sin las colas")
++        r.casi(res["area"], 400.0,
++               "con el área del cuadro de adentro, no la de las líneas largas", 1e-6)
++
++    # El control: que el cuadro justo dé exactamente lo mismo. Si los dos no
++    # coincidieran, lo de arriba estaría midiendo otra cosa.
++    d2, _ = _doc(CUADRO_JUSTO)
++    res2 = contorno.de_punto(d2, [5, 5])
++    r.igual([[round(v, 9) for v in q] for q in res2.get("rutas", [[]])[0]],
++            [[round(v, 9) for v in q] for q in res.get("rutas", [[]])[0]],
++            "y da el MISMO contorno que si las líneas se tocaran justo en la punta")
++
++    # -- 2 · la isla se queda en blanco -------------------------------------- #
++    d, hechas = _doc(CUADRO_PASADO + COLUMNA)
++    res = contorno.de_punto(d, [2, 2])
++    r.igual(res.get("islas"), 1, "una columna adentro se encuentra como isla")
++    r.casi(_area_util(res), 400.0 - 16.0,
++           "y se resta del área rayada: la columna queda en blanco, no rayada", 0.5)
++    r.igual(len(res.get("rutas", [])), 2,
++            "el contorno sale como dos rutas —la de afuera y el hueco— que es lo que "
++            "core/rayado.py ya sabe rayar con regla par-impar")
++
++    # Picar DENTRO de la columna raya la columna, no el cuarto.
++    dentro_col = contorno.de_punto(d, [10, 10])
++    r.casi(dentro_col.get("area", 0), 16.0,
++           "y picando dentro de la columna se raya la columna, no el cuarto", 1e-6)
++
++    # -- 3 · elegir un grupo de líneas da lo mismo que picar adentro ---------- #
++    ids = [e.id for e in hechas[4:]]        # las cuatro de la columna
++    por_ids = contorno.de_ids(d, ids)
++    r.igual([[round(v, 9) for v in q] for q in por_ids.get("rutas", [[]])[0]],
++            [[round(v, 9) for v in q] for q in dentro_col.get("rutas", [[]])[0]],
++            "elegir el grupo de líneas da el mismo contorno que picar adentro")
++
++    # -- 4 · el arco sigue siendo arco --------------------------------------- #
++    # Medio disco: un diámetro y un arco de 180°. El área exacta es πr²/2.
++    d, _ = _doc([([-10, 0], [10, 0])], [([0, 0], 10, 0, 180)])
++    res = contorno.de_punto(d, [0, 5])
++    r.igual(len(res.get("rutas", [[]])[0]), 2,
++            "un medio disco son DOS vértices —la recta y el arco— y no una ristra de "
++            "cuerdas: el arco se rearma como bulge")
++    if "rutas" in res:
++        bulges = [q[2] for q in res["rutas"][0] if abs(q[2]) > 1e-9]
++        r.igual(len(bulges), 1, "con un solo bulge, el del arco")
++        r.casi(bulges[0], math.tan(math.pi / 4),
++               "y ese bulge vale tan(180°/4) = 1, que es lo que el DXF entiende por "
++               "medio círculo", 1e-9)
++        r.casi(_area_util(res), math.pi * 100 / 2,
++               "y el área cuadra con πr²/2: el arco no se aplanó", 0.3)
++
++    # Una esquina redondeada: el bulge de un arco de 90° es tan(22.5°).
++    d, _ = _doc([([0, 0], [10, 0]), ([10, 0], [10, 5]), ([5, 10], [0, 10]), ([0, 10], [0, 0])],
++                [([5, 5], 5, 0, 90)])
++    res = contorno.de_punto(d, [1, 1])
++    if "rutas" in res:
++        b = [q[2] for q in res["rutas"][0] if abs(q[2]) > 1e-9]
++        r.igual(len(b), 1, "una esquina redondeada deja un solo bulge")
++        r.casi(b[0], math.tan(math.radians(22.5)),
++               "que vale tan(90°/4): un bulge de más abombaría el contorno y el rayado "
++               "se saldría de la pared", 1e-9)
++
++    # Un círculo entero: dos medios arcos con bulge 1, como lo guarda el DXF.
++    d, _ = _doc([], [([0, 0], 10, 0, 0)])
++    res = contorno.de_punto(d, [0, 0])
++    r.igual(len(res.get("rutas", [[]])[0]), 2,
++            "un círculo sale como dos medios arcos, que es como el DXF guarda un "
++            "contorno circular")
++    if "rutas" in res:
++        r.cierto(all(abs(q[2] - 1.0) < 1e-9 for q in res["rutas"][0]),
++                 "los dos con bulge 1", str([q[2] for q in res["rutas"][0]]))
++
++    # -- 5 · el hueco se dice dónde está ------------------------------------- #
++    d, _ = _doc(CUADRO_JUSTO[:3])            # le falta un lado
++    res = contorno.de_punto(d, [5, 5])
++    r.igual(res.get("error"), "abierto",
++            "si las líneas no cierran NO se raya (lo escogió Mike con botones)")
++    sueltas = sorted([round(s[0], 6), round(s[1], 6)] for s in res.get("sueltas", []))
++    r.igual(sueltas, [[0.0, 0.0], [0.0, 20.0]],
++            "y se dicen las coordenadas de las dos puntas sueltas, que son las bocas "
++            "del hueco: sin eso habría que buscarlo a ojo en el plano")
++
++    # Un hueco chico, del tamaño que de verdad aparece en un plano.
++    d, _ = _doc(CUADRO_JUSTO[:3] + [([0, 20], [0, 0.5])])
++    res = contorno.de_punto(d, [5, 5])
++    r.igual(res.get("error"), "abierto", "medio milímetro de hueco también detiene el rayado")
++    sueltas = sorted([round(s[0], 6), round(s[1], 6)] for s in res.get("sueltas", []))
++    r.igual(sueltas, [[0.0, 0.0], [0.0, 0.5]],
++            "y se señalan las dos puntas del hueco chico, no el contorno entero")
++
++    # -- 6 · picar afuera no es un hueco ------------------------------------- #
++    d, _ = _doc(CUADRO_JUSTO)
++    res = contorno.de_punto(d, [-5, 5])
++    r.igual(res.get("error"), "afuera",
++            "picar fuera de un cuadro perfecto dice «afuera», no «no cierra»: mandar a "
++            "buscar un hueco que no existe es peor que no decir nada")
++
++    # -- 7 · el DXF dice cuál ruta es la isla -------------------------------- #
++    # Esto se vio mal el 15-dic: `export/dxf.py` marcaba TODAS las rutas con
++    # flags=1 («contorno externo»), así que una isla viajaba al DXF declarada
++    # como contorno. Se veía bien de casualidad. Y el estilo de isla salía 1
++    # («sólo lo de más afuera») porque `set_pattern_fill` lo pisa, mientras que
++    # draw101 pinta en pantalla con par-impar, que es el estilo 0: con islas
++    # anidadas el plano se vería distinto en AutoCAD que en draw101.
++    import os
++    import tempfile
++
++    import ezdxf
++
++    from export import dxf as mod_dxf
++
++    d, _ = _doc(CUADRO_JUSTO + COLUMNA)
++    res = contorno.de_punto(d, [2, 2])
++    for solido, patron in ((False, "ANSI31"), (True, "SOLID")):
++        d.agregar(E.CLASES["rayado"](rutas=res["rutas"], patron=patron, solido=solido,
++                                     escala=1, angulo=0))
++        ruta = os.path.join(tempfile.mkdtemp(), "t064.dxf")
++        mod_dxf.escribir(d, ruta)
++        h = [x for x in ezdxf.readfile(ruta).modelspace() if x.dxftype() == "HATCH"][-1]
++        banderas = [pa.path_type_flags for pa in h.paths]
++        r.igual(len(h.paths), 2, f"el rayado {patron} viaja al DXF con sus dos rutas")
++        r.cierto(bool(banderas[0] & 1),
++                 f"{patron}: la de afuera va marcada como contorno externo", str(banderas))
++        r.cierto(not (banderas[1] & 1),
++                 f"{patron}: y la isla NO va marcada como contorno externo, que es lo que "
++                 "le dice a AutoCAD que es un hueco", str(banderas))
++        r.igual(h.dxf.hatch_style, 0,
++                f"{patron}: y el estilo de isla es «anidado» (0), el mismo par-impar con "
++                "que draw101 pinta en pantalla")
++
++    # -- 8 · que no se atore en un plano grande ------------------------------ #
++    d = Documento()
++    for i in range(40):
++        for j in range(40):
++            x, y = i * 10, j * 10
++            d.agregar(E.Linea(p1=[x, y, 0], p2=[x + 10, y, 0]))
++            d.agregar(E.Linea(p1=[x, y, 0], p2=[x, y + 10, 0]))
++    t0 = time.time()
++    res = contorno.de_punto(d, [205, 205], radio=60)
++    ms = (time.time() - t0) * 1000
++    r.cierto("rutas" in res, f"en un plano de {len(d.entidades)} entidades sí encuentra el área")
++    r.cierto(ms < 3000, f"y no se atora: {ms:.0f} ms con el recorte de alrededor", f"{ms:.0f} ms")
++
++    # -- 9 · y el comando de verdad, con el ratón ---------------------------- #
++    if not navegador.hay_navegador():
++        r.cierto(True, "(sin Playwright en esta máquina: la parte de pantalla se salta)")
++        return
++    _pantalla(r)
