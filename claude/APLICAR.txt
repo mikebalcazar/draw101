@@ -112,3 +112,11 @@ B19-t035-al-dia.patch
 0.27.2-a-notas-fuera-de-build.patch
 0.27.2-b-t063.patch
 0.27.2-c-version.patch
+0.28.0-a-contorno.patch
+0.28.0-b-servidor.patch
+0.28.0-c-rayado.patch
+0.28.0-d-dxf.patch
+0.28.0-e-impresoras.patch
+0.28.0-f-t064.patch
+0.28.0-g-t058.patch
+0.28.0-h-version.patch

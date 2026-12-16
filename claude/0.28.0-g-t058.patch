@@ -1,0 +1,141 @@
+diff --git a/pruebas/t058_imprimir_ventana.py b/pruebas/t058_imprimir_ventana.py
+index 1b192f1..6aed6bb 100644
+--- a/pruebas/t058_imprimir_ventana.py
++++ b/pruebas/t058_imprimir_ventana.py
+@@ -46,18 +46,37 @@ VERIFICADA ROMPIENDO EL CÓDIGO, una rotura a la vez:
+     exactamente el plano que no se puede medir y que este diseño evita
+   · centrar en el dibujo en vez de en lo trazado → 1
+   · que Ctrl+P vuelva a mandar siempre a la hoja → 1
+   · que la hoja de imprimir SÍ se guarde en el documento → 2
+ 
++LA LISTA DE IMPRESORAS (0.28.0), rota aparte:
++
++  · volver el campo del modelo a «teclear a mano», que era el bug → 1
++  · quitar el PDF de draw101 cuando no hay ninguna impresora de PDF → 1
++  · ofrecerlo siempre, aunque ya haya una → 2
++  · no señalar cuál es la predeterminada → 1
++  · no preseleccionar la predeterminada de Windows → 1
++
+ Y DOS COMPROBACIONES DE ESTA PRUEBA NO MEDÍAN NADA la primera vez; las dos se
+ cazaron viendo una rotura salir verde:
+ 
+   · la del rótulo decía `papel.escala_del_rotulo(L) if hasattr(...) else "S/E"`,
+     con un nombre de función que no existe: comparaba "S/E" contra "S/E".
+   · la del centro trazaba un rectángulo cuyo centro era, por casualidad, el
+     mismo que el del dibujo de la prueba, así que no distinguía entre centrar
+     en lo trazado y centrar en el dibujo.
++
++Y OTRAS DOS en la parte de las impresoras, el 15-dic-2026:
++
++  · «las de PDF salen marcadas» buscaba «PDF» en la etiqueta, y la impresora SE
++    LLAMA «Adobe PDF»: pasaba por el nombre y no por la marca. Al mirarlo de
++    cerca la marca sobraba —sólo se le ponía a las que ya decían PDF, y la
++    etiqueta acababa diciendo «Adobe PDF · PDF»— así que se quitó del código en
++    vez de probarla más fuerte.
++  · «preselecciona la predeterminada» no distinguía nada porque en los datos de
++    la prueba la predeterminada era TAMBIÉN la primera de la lista, y los dos
++    caminos del código daban lo mismo. Ahora va segunda a propósito.
+ """
+ 
+ from __future__ import annotations
+ 
+ from core import papel
+@@ -242,9 +261,99 @@ def _pantalla(r: comun.Reporte) -> None:
+                  "y dice a qué escala quedó: llenar la hoja no es excusa para esconderlo")
+         r.casi(previa["escala"], 1.0, "y sale a tamaño real en su propio papel", 1e-6)
+         pagina.evaluate("() => { const c = document.querySelector('.previa-imp'); c && c.remove(); }")
+ 
++        # --- 10. LA LISTA DE IMPRESORAS DEL CUADRO DEL MODELO  ·  0.28.0 ----
++        #
++        # Mike, 15-dic-2026: «tampoco me deja "imprimir" en un PDF que no sea con
++        # acrobat. Cuando uso el comando CTRL+P y me abre la ventana, quiero que
++        # me de opciones de imprimir en todas las impresoras instaladas en la
++        # compu (incluido PDF de adobe si está, sino el Microsoft PDF, o un PDF
++        # de draw101)».
++        #
++        # QUÉ PASABA: el cuadro de Ctrl+P del MODELO pedía la impresora en un
++        # campo PARA TECLEAR el nombre a mano y nunca llamaba a
++        # `listar-impresoras`. Sin nombre escrito se mandaba `deviceName: null`
++        # y salía el cuadro de Windows, que es de donde venía lo de Acrobat. El
++        # cuadro de una hoja de papel sí tenía la lista desde antes.
++        #
++        # Aquí se finge el puente de Electron, porque en el contenedor de pruebas
++        # no hay ninguna impresora de verdad: lo que se mide es que el cuadro
++        # PIDA la lista y la ENSEÑE, no qué impresoras tiene esta máquina.
++        pagina.evaluate("""() => {
++            window.t101 = window.t101 || {};
++            window.t101.htmlAPDF = async () => ({ ruta: "/tmp/x.pdf" });
++            // La predeterminada va SEGUNDA a propósito: si fuera la primera,
++            // «tomar la predeterminada» y «tomar la primera de la lista»
++            // darían lo mismo y esto no distinguiría los dos caminos. Se vio
++            // el 15-dic rompiendo el código: la rotura salía en verde.
++            window.t101.impresoras = async () => ([
++              { nombre: "Adobe PDF", omision: false },
++              { nombre: "HP LaserJet 400", omision: true },
++            ]);
++        }""")
++        lista = pagina.evaluate("async () => await listaDeImpresoras()")
++        nombres = [o[0] for o in lista["opciones"]]
++        r.igual(nombres, ["Adobe PDF", "HP LaserJet 400"],
++                "el cuadro pide las impresoras instaladas, todas")
++        # Aquí había una comprobación de que las de PDF salieran «marcadas». Se
++        # cayó al romper el código a propósito: buscaba «PDF» en la etiqueta, y
++        # la impresora SE LLAMA «Adobe PDF», así que pasaba por el nombre y no
++        # por la marca. Mirándolo de cerca, la marca sobraba —sólo se le ponía a
++        # las que ya decían PDF— y se quitó del código en vez de probarla más
++        # fuerte. Lo que queda medido es que la etiqueta diga el nombre y cuál es
++        # la predeterminada, que es para lo que sirve.
++        r.igual([o[1] for o in lista["opciones"]],
++                ["Adobe PDF", "HP LaserJet 400  (predeterminada)"],
++                "y la etiqueta dice el nombre tal cual, con la predeterminada señalada")
++        r.igual(lista["inicial"], "HP LaserJet 400",
++                "con la predeterminada de Windows ya escogida, y no la primera de la "
++                "lista: aquí la predeterminada es la SEGUNDA, para que se note la "
++                "diferencia")
++
++        # Sin ninguna impresora de PDF, aparece la de draw101: es la que no
++        # depende de ningún controlador.
++        pagina.evaluate("""() => {
++            window.t101.impresoras = async () => ([{ nombre: "HP LaserJet 400", omision: true }]);
++        }""")
++        lista2 = pagina.evaluate("async () => await listaDeImpresoras()")
++        r.cierto(any(o[0] == "__PDF101__" for o in lista2["opciones"]),
++                 "si la PC no tiene NINGUNA impresora de PDF, se ofrece el PDF de draw101",
++                 str([o[0] for o in lista2["opciones"]]))
++        r.cierto(not any(o[0] == "__PDF101__" for o in lista["opciones"]),
++                 "y si sí tiene una, no se ofrece de más")
++
++        # Y que el cuadro del modelo lo ENSEÑE como lista desplegable y no como
++        # un campo para teclear, que es el bug que reportó Mike.
++        pagina.evaluate("""() => {
++            window.t101.impresoras = async () => ([
++              { nombre: "HP LaserJet 400", omision: true },
++              { nombre: "Microsoft Print to PDF", omision: false },
++            ]);
++            Papel.imprimirVentanaDelModelo();
++        }""")
++        pagina.wait_for_timeout(600)
++        campo = pagina.evaluate("""() => {
++            const d = document.querySelector('.dlg');
++            if (!d) return { hay: false };
++            const sel = [...d.querySelectorAll('select')];
++            const texto = [...d.querySelectorAll('input[type=text]')].length;
++            return { hay: true,
++                     selects: sel.length,
++                     opciones: sel.map((s) => [...s.options].map((o) => o.value)),
++                     textos: texto };
++        }""")
++        r.cierto(campo.get("hay"), "el cuadro de Ctrl+P del modelo abre", str(campo))
++        if campo.get("hay"):
++            tiene = any("Microsoft Print to PDF" in o for o in campo.get("opciones", []))
++            r.cierto(tiene,
++                     "y la impresora se escoge de una LISTA con las instaladas —incluida la "
++                     "de PDF— y ya no se teclea el nombre a mano",
++                     str(campo.get("opciones")))
++        pagina.keyboard.press("Escape")
++        pagina.wait_for_timeout(200)
++
+ 
+ def correr(r: comun.Reporte) -> None:
+     _motor(r)
+     _pantalla(r)
