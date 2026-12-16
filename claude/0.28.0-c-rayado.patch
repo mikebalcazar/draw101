@@ -1,0 +1,192 @@
+diff --git a/ui/dibujar.js b/ui/dibujar.js
+index e904fff..e192993 100644
+--- a/ui/dibujar.js
++++ b/ui/dibujar.js
+@@ -528,15 +528,36 @@ Comandos.registrar({
+ });
+ 
+ /* ===================================================================== */
+ /* 26 · Rayado                                                           */
+ /* ===================================================================== */
+-/* Se raya **eligiendo el contorno**, no picando dentro. Detectar el contorno a
+- * partir de un clic interior exige rastrear islas y aristas sueltas, y en un
+- * plano de obra medio dibujado eso falla más de lo que acierta. Elegir la
+- * polilínea o el círculo que hace de borde siempre da el resultado que el
+- * usuario esperaba. */
++/* TRES MANERAS DE MARCAR EL ÁREA  ·  0.28.0
++ *
++ * Mike, 15-dic-2026: «cuando hago hatch, quiero poder marcar el área con un
++ * grupo de líneas, solo dar click dentro del área creada por las líneas, o usar
++ * una polilinea cerrada».
++ *
++ * Aquí decía, hasta esa fecha, justo lo contrario: «se raya eligiendo el
++ * contorno, no picando dentro… en un plano de obra medio dibujado eso falla más
++ * de lo que acierta». La preocupación era cierta y no se tiró a la basura: lo
++ * que hacía fallar era **rellenar de más** cuando el área no cerraba. Eso ahora
++ * no puede pasar, porque cuando no cierra NO se raya: se marca el hueco con una
++ * cruz en la pantalla y se dicen sus coordenadas. Lo escogió Mike con botones el
++ * 15-dic, teniendo enfrente que rayar no modifica el dibujo y que por eso se
++ * habrían podido cerrar los huecos solos.
++ *
++ * Las tres maneras entran por el mismo lugar y sin modos:
++ *
++ *   · hay algo seleccionado  → se usa eso (un grupo de líneas, o la polilínea
++ *     cerrada de siempre). Es la regla de «selección previa» que Mike pidió el
++ *     9-sep y que ya vale en todo el programa.
++ *   · se pica en el vacío    → el motor busca qué área encierra ese punto.
++ *   · se teclea S            → se eligen las líneas y luego Enter.
++ *
++ * La cuenta vive en `core/contorno.py` y se prueba sin abrir un navegador
++ * (`pruebas/t064`). Las islas salen como hueco porque `core/rayado.py` raya con
++ * regla par-impar desde siempre: una columna adentro del cuarto no se raya. */
+ /* La galería de patrones  ·  0.20.0.
+  *
+  * Mike (9-sep-2026): «cuando cree un hatch, antes de cerrar el comando pídeme
+  * seleccionar un patrón y abre una pequeña galería; mouse over predibuja en
+  * el modelo; Enter para confirmar». Sale junto al cursor con una miniatura de
+@@ -655,37 +676,115 @@ const Galeria = (() => {
+   function cerrar() { if (!caja) return; if (caja._quitar) caja._quitar(); caja.remove(); caja = null; }
+   return { elegir, cerrar, miniatura, get abierta() { return !!caja; } };
+ })();
+ window.Galeria = Galeria;
+ 
++/** El contorno a rayar: de lo seleccionado, de un clic adentro, o de las líneas
++ *  que se elijan. Devuelve {rutas, asociado} o null si no se pudo (y ya dijo
++ *  por qué).
++ *
++ *  `asociado` son los ids del contorno cuando se conocen —sirve para resaltarlo
++ *  en la galería— y va vacío cuando el contorno se trazó a partir de un clic,
++ *  porque ahí no hay una entidad que sea «el contorno». */
++async function contornoARayar() {
++  const pedir = async (cuerpo) => {
++    try { return await post("/api/contorno", cuerpo); }
++    catch (e) { Comandos.eco(e.message, "malo"); return null; }
++  };
++
++  // 1 · Lo que ya esté seleccionado manda (la regla de siempre en draw101).
++  if (estado.sel.size) {
++    const ids = [...estado.sel];
++    const r = await pedir({ ids });
++    Seleccion.limpiar();
++    return quejarseOEntregar(r, ids);
++  }
++
++  // 2 · Un clic adentro, o S para elegir las líneas.
++  let q;
++  try {
++    q = await Entrada.pedirPunto({
++      mensaje: "Pica dentro del área a rayar (S para elegir las líneas)",
++      opciones: ["S"],
++    });
++  } catch (e) {
++    if (e && e.message === "cancelado") { Comandos.eco("Cancelado."); return null; }
++    throw e;
++  }
++
++  if (!Array.isArray(q)) {              // tecleó S
++    const ids = await Seleccion.pedir({ mensaje: "Elige las líneas que forman el área" });
++    if (!ids || !ids.length) { Comandos.eco("Cancelado."); return null; }
++    const r = await pedir({ ids });
++    Seleccion.limpiar();
++    return quejarseOEntregar(r, ids);
++  }
++
++  // El recorte de alrededor: un plano trae marcos y rótulos de otros planos, y
++  // la cara que encierra un punto nunca los necesita. Se toma lo que se ve en
++  // pantalla, que es con lo que el usuario está trabajando.
++  const esc = estado.vista && estado.vista.escala;
++  const radio = esc ? (window.innerWidth + window.innerHeight) / 2 / esc : null;
++  const r = await pedir({ punto: [q[0], q[1]], radio });
++  return quejarseOEntregar(r, []);
++}
++
++/** Si el motor encontró el contorno lo entrega; si no, lo explica donde se vea.
++ *
++ *  El hueco se marca CON UNA CRUZ EN LA PANTALLA además de decirse en la
++ *  consola: en un plano de veinte mil piezas, unas coordenadas en la consola
++ *  obligan a ir a buscarlas a mano. La cruz es del tamaño de la pantalla y no
++ *  del dibujo, así que se ve igual con cualquier zoom. */
++function quejarseOEntregar(r, ids) {
++  if (!r) return null;
++  if (r.rutas && r.rutas.length) {
++    if (r.islas) {
++      Comandos.eco(`Contorno encontrado · ${r.islas} isla(s) quedan en blanco.`, "bien");
++    }
++    return { rutas: r.rutas, asociado: ids };
++  }
++  if (r.error === "abierto") {
++    const n = (r.sueltas || []).length;
++    estado.hule = { punteado: false,
++                    partes: (r.sueltas || []).map((s) => ({ tipo: "marca", p: s })) };
++    pintar();
++    const donde = (r.sueltas || []).slice(0, 4)
++      .map((s) => `(${mm(s[0])}, ${mm(s[1])})`).join("  ");
++    Comandos.eco(
++      `Las líneas no cierran: el área queda abierta en ${n} punta(s). ` +
++      `Marcadas con una cruz: ${donde}${n > 4 ? " …" : ""}. ` +
++      "Ciérralas (UNIR, RECORTAR o ALARGAR) y vuelve a rayar.", "malo");
++    return null;
++  }
++  if (r.error === "afuera") {
++    Comandos.eco("Ese punto cae FUERA del contorno. Pica dentro del área que quieres rayar.", "malo");
++    return null;
++  }
++  Comandos.eco("No hay líneas alrededor de ese punto.", "malo");
++  return null;
++}
++
+ Comandos.registrar({
+   nombre: "RAYADO", alias: ["H", "SOMBREADO"],
+-  ayuda: "Raya una polilínea cerrada o un círculo: se elige el patrón en una galería con previa",
++  ayuda: "Raya un área: pica dentro, o elige las líneas que la forman, o una polilínea cerrada",
+   correr: async (args) => {
+-    const id = await Seleccion.pedirUna({
+-      mensaje: "Elige el contorno cerrado a rayar",
+-      filtro: (e) => (e.tipo === "polilinea" && e.cerrada) || e.tipo === "circulo",
+-      queja: "El contorno tiene que ser una polilínea cerrada o un círculo.",
+-    });
+-    const ent = await api(`/api/entidad/${id}`);
+-    let rutas;
+-    if (ent.tipo === "circulo") {
+-      // el círculo se pasa como dos medios arcos: es como el DXF guarda un
+-      // contorno circular en una ruta de polilínea
+-      rutas = [[[ent.centro[0] - ent.radio, ent.centro[1], 1],
+-                [ent.centro[0] + ent.radio, ent.centro[1], 1]]];
+-    } else {
+-      rutas = [ent.puntos.map((p) => [p[0], p[1], p[2] || 0])];
+-    }
++    const hallado = await contornoARayar();
++    if (!hallado) return;
++    const { rutas, asociado } = hallado;
++    const id = asociado[0] || null;
+     // El patrón: por argumento (RAYADO ANSI31) o en la galería, con previa.
+     let patron = (args[0] || "").toUpperCase();
+     let ultimo = "SOLID";
+     try { ultimo = localStorage.getItem("ultimo_rayado") || "SOLID"; } catch (_) {}
+     if (!patron) {
+       const { patrones } = await api("/api/rayados");
+       Comandos.pedir("Elige el patrón en la galería (Enter confirma)");
+-      estado.sel.clear(); estado.sel.add(id); Seleccion.refrescar();
++      // Se resalta el contorno sólo cuando es una entidad: un contorno trazado
++      // a partir de un clic no es ninguna entidad que se pueda resaltar.
++      estado.sel.clear();
++      if (id) estado.sel.add(id);
++      Seleccion.refrescar();
+       let vez = 0;
+       const previa = async (nombre) => {
+         const mia = ++vez;
+         try {
+           const r = await post("/api/rayado/previa", { rutas, patron: nombre, escala: 1, angulo: 0 });
+@@ -703,11 +802,11 @@ Comandos.registrar({
+       if (!patron) return Comandos.eco("Cancelado.");
+     }
+     try { localStorage.setItem("ultimo_rayado", patron); } catch (_) {}
+     await crearEntidad({
+       tipo: "rayado", rutas, patron,
+-      solido: patron === "SOLID", escala: 1, angulo: 0, asociado: [id],
++      solido: patron === "SOLID", escala: 1, angulo: 0, asociado,
+       capa: estado.resumen.capas.some((c) => c.nombre === "T101-RAYADO")
+         ? "T101-RAYADO" : estado.resumen.capa_activa,
+     }, "Rayado");
+     Comandos.eco(`Rayado ${patron.toLowerCase()}.`);
+   },
