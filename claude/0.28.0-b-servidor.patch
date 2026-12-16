@@ -1,0 +1,54 @@
+diff --git a/server.py b/server.py
+index 5659146..d792163 100644
+--- a/server.py
++++ b/server.py
+@@ -2067,10 +2067,51 @@ def rayado_previa(entrada: PreviaRayado):
+         lineas = mod_rayado.rayas(entrada.rutas, patron, entrada.escala, entrada.angulo,
+                                   S.doc.mm_por_unidad())
+     return _json({"lineas": lineas, "poligonos": [], "solido": False})
+ 
+ 
++class ContornoPedido(BaseModel):
++    """Lo que RAYADO manda para que el motor le encuentre el contorno."""
++    punto: list | None = None       # clic dentro del área
++    ids: list | None = None         # o un grupo de líneas elegidas
++    espacio: str = ""
++    radio: float | None = None      # recorte alrededor del punto, en unidades
++
++
++@app.post("/api/contorno")
++def contorno_de_area(entrada: ContornoPedido):
++    """El contorno de un área, para rayarla  ·  0.28.0
++
++    Mike, 15-dic-2026: «quiero poder marcar el área con un grupo de líneas, solo
++    dar click dentro del área creada por las líneas, o usar una polilinea
++    cerrada».
++
++    NO TOCA EL DIBUJO: no abre transacción porque no crea ni mueve nada. El
++    contorno se calcula y se devuelve; quien raya es el comando, después, con
++    `/api/entidad` como siempre.
++
++    Devuelve `rutas` —la de afuera primero y las islas después, que es como
++    `core/rayado.py` las raya con regla par-impar— o `error` con el motivo:
++
++      · «abierto»     las líneas no cierran. Vienen las coordenadas de las
++                      puntas sueltas en `sueltas`, para marcar el hueco en la
++                      pantalla. No se raya: lo escogió Mike con botones.
++      · «afuera»      la geometría cierra, pero el clic cayó fuera de ella.
++      · «sin_lineas»  no hay nada alrededor.
++    """
++    from core import contorno as mod_contorno
++    with S.candado:
++        if entrada.ids:
++            r = mod_contorno.de_ids(S.doc, entrada.ids, entrada.espacio or "")
++        elif entrada.punto:
++            r = mod_contorno.de_punto(S.doc, entrada.punto, entrada.espacio or "",
++                                      entrada.radio)
++        else:
++            raise HTTPException(400, "Hace falta un punto o un grupo de entidades.")
++    return _json(r)
++
++
+ class NuevaEntidad(BaseModel):
+     entidad: dict
+     accion: str = "Dibujar"

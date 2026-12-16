@@ -1,0 +1,39 @@
+diff --git a/export/dxf.py b/export/dxf.py
+index d3d57c4..0382965 100644
+--- a/export/dxf.py
++++ b/export/dxf.py
+@@ -203,17 +203,32 @@ def _escribir_entidad(espacio, e, res: ResultadoEscritura) -> None:
+             espacio.add_mtext(e.texto, dxfattribs=a2).set_location(tuple(e.p[:2]))
+         elif t == "insercion":
+             espacio.add_blockref(e.bloque, tuple(e.p[:2]), dxfattribs=dict(
+                 a, xscale=e.escala[0], yscale=e.escala[1], rotation=e.rotacion))
+         elif t == "rayado":
++            # hatch_style 0 = «anidado»: se raya alternando por profundidad, que
++            # es exactamente la regla par-impar con la que draw101 pinta en
++            # pantalla y exporta a SVG (`core/rayado._cruces` y el `evenodd` del
++            # lienzo). ezdxf deja 1 = «sólo lo de más afuera», y con eso una isla
++            # dentro de otra se vería rayada en draw101 y en blanco en AutoCAD.
++            # Con una sola isla las dos dan igual; la diferencia aparece anidando.
+             h = espacio.add_hatch(dxfattribs=a)
+             if not e.solido:
+                 h.set_pattern_fill(e.patron, scale=e.escala, angle=e.angulo)
+-            for ruta in e.rutas:
++            # La PRIMERA ruta es el contorno de afuera; las demás son islas
++            # (ver core/contorno.py). AutoCAD distingue las dos cosas por la
++            # bandera de la ruta: 1 = externa, 0 = interior. Hasta la 0.27.2
++            # aquí iban TODAS con 1, y una isla marcada como contorno externo es
++            # una ruta que el lector tiene que adivinar; con el estilo de rayado
++            # por omisión se ve bien de pura casualidad.
++            for i, ruta in enumerate(e.rutas):
+                 h.paths.add_polyline_path(
+                     [(p[0], p[1], p[2] if len(p) > 2 else 0.0) for p in ruta],
+-                    is_closed=True, flags=1)
++                    is_closed=True, flags=1 if i == 0 else 0)
++            # AL FINAL y no al crear el rayado: `set_pattern_fill` lo pisa a 1
++            # («sólo lo de más afuera»). Se comprobó con ezdxf el 15-dic-2026.
++            h.dxf.hatch_style = 0
+         elif t == "cota":
+             _escribir_cota(espacio, e, a)
+         elif t == "imagen":
+             # A propósito: ver el comentario de core/entidades.Imagen.
+             res.perdidas.append(f"imagen de referencia {e.id} (no viaja al DXF)")
