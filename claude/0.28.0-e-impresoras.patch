@@ -1,0 +1,225 @@
+diff --git a/electron/main.js b/electron/main.js
+index f204f57..96b5eec 100644
+--- a/electron/main.js
++++ b/electron/main.js
+@@ -485,10 +485,58 @@ ipcMain.handle("imprimir-html", async (_e, html, opciones) => {
+     if (!oculta.isDestroyed()) oculta.destroy();
+     try { fs.unlinkSync(ruta); } catch (_) { /* nada */ }
+   }
+ });
+ 
++/* Un PDF de la misma hoja, SIN pasar por ninguna impresora  ·  0.28.0
++ *
++ * Mike, 15-dic-2026: «quiero que me de opciones de imprimir en todas las
++ * impresoras instaladas en la compu (incluido PDF de adobe si está, sino el
++ * Microsoft PDF, o un PDF de draw101)».
++ *
++ * Las dos primeras salen solas en cuanto el cuadro usa la lista de verdad: Adobe
++ * PDF y «Microsoft Print to PDF» son impresoras instaladas como cualquier otra.
++ * Ésta es la tercera, la que no depende de ningún controlador: Chromium arma el
++ * PDF él mismo a partir del mismo HTML que se mandaría a imprimir. Sirve cuando
++ * no hay ninguna impresora de PDF, y sirve cuando la hay pero su controlador se
++ * atora con el cuadro de «guardar como», que es de lo que se queja un usuario
++ * cuando dice que sólo le imprime con Acrobat.
++ *
++ * Sale a una carpeta temporal y se abre con el visor del sistema, igual que el
++ * PDF de IMPRIMIR: imprimir no debe dejar basura en el escritorio de nadie. */
++ipcMain.handle("html-a-pdf", async (_e, html, opciones) => {
++  const o = opciones || {};
++  const os = require("os");
++  const tmp = path.join(os.tmpdir(), `draw101-pdf-${Date.now()}.html`);
++  fs.writeFileSync(tmp, html, "utf-8");
++  const oculta = new BrowserWindow({
++    show: false,
++    webPreferences: { contextIsolation: true, nodeIntegration: false },
++  });
++  try {
++    await oculta.loadURL("file://" + tmp.replace(/\\/g, "/"));
++    await new Promise((r) => setTimeout(r, 400));
++    const ajustes = { printBackground: true, margins: { marginType: "none" } };
++    if (o.anchoMM && o.altoMM) {
++      // Igual que en `imprimir-html`: el papel se pide vertical y se gira con
++      // `landscape`, porque un tamaño ya apaisado más landscape lo gira dos veces.
++      const corto = Math.min(o.anchoMM, o.altoMM), largo = Math.max(o.anchoMM, o.altoMM);
++      ajustes.pageSize = { width: Math.round(corto * 1000), height: Math.round(largo * 1000) };
++      ajustes.landscape = !!o.horizontal;
++    }
++    const datos = await oculta.webContents.printToPDF(ajustes);
++    const salida = path.join(os.tmpdir(), `${o.nombre || "draw101"}-${Date.now()}.pdf`);
++    fs.writeFileSync(salida, datos);
++    return { ruta: salida };
++  } catch (e) {
++    return { error: e.message };
++  } finally {
++    if (!oculta.isDestroyed()) oculta.destroy();
++    try { fs.unlinkSync(tmp); } catch (_) { /* nada */ }
++  }
++});
++
+ /* --- la nube (draw101 0.22.0) --- */
+ 
+ /* Ninguno de estos avienta: contestan por qué no se pudo. Si la nube falla, se
+  * sigue dibujando y guardando en la máquina, que es lo que importa. */
+ ipcMain.handle("nube-indice-ya", () => nube.indiceYa());
+diff --git a/electron/preload.js b/electron/preload.js
+index 74de829..0ecca35 100644
+--- a/electron/preload.js
++++ b/electron/preload.js
+@@ -16,10 +16,11 @@ contextBridge.exposeInMainWorld("t101", {
+   },
+   abrirArchivo: (ruta) => ipcRenderer.invoke("abrir-con-sistema", ruta),
+   imprimirPDF: (ruta, opciones) => ipcRenderer.invoke("imprimir-pdf", ruta, opciones),
+   imprimirHTML: (html, opciones) => ipcRenderer.invoke("imprimir-html", html, opciones),
+   impresoras: () => ipcRenderer.invoke("listar-impresoras"),
++  htmlAPDF: (html, opciones) => ipcRenderer.invoke("html-a-pdf", html, opciones),
+   // Una imagen al portapapeles del sistema (CAPTURA / SS).
+   copiarImagen: (dataURL) => ipcRenderer.invoke("copiar-imagen", dataURL),
+   // Bajar un archivo con la red de Chromium (proceso principal: sin CORS y con
+   // los certificados de Windows). Devuelve la ruta donde quedó.
+   bajar: (url, nombre, alAvanzar) => {
+diff --git a/ui/papel.js b/ui/papel.js
+index 2e3e019..7e51822 100644
+--- a/ui/papel.js
++++ b/ui/papel.js
+@@ -1019,39 +1019,74 @@ Comandos.registrar({
+  * hay que tocar bandeja, dúplex o tamaño de papel.
+  *
+  * Por qué se recuerda la última: en un taller la impresora es siempre la
+  * misma, y pasar por el cuadro de Windows en cada hoja son doscientos clics al
+  * mes que no deciden nada. */
+-async function cuadroDeImpresion(cuantas) {
++/* La lista de impresoras que ven los dos cuadros de impresión  ·  0.28.0
++ *
++ * Mike, 15-dic-2026: «tampoco me deja "imprimir" en un PDF que no sea con
++ * acrobat. Cuando uso el comando CTRL+P y me abre la ventana, quiero que me de
++ * opciones de imprimir en todas las impresoras instaladas en la compu (incluido
++ * PDF de adobe si está, sino el Microsoft PDF, o un PDF de draw101)».
++ *
++ * QUÉ PASABA. El cuadro de Ctrl+P del MODELO pedía la impresora en un campo
++ * para teclear el nombre a mano y nunca llamaba a `listar-impresoras`. Si no se
++ * escribía nada salía el cuadro de Windows, y de ahí venía lo de Acrobat. El
++ * cuadro de una hoja de papel sí tenía la lista desde antes; ahora los dos usan
++ * ésta, que es una sola.
++ *
++ * Las de PDF no llevan marca: se reconocen por el nombre, que es también como
++ * las detecta el código. Lo que sí se agrega, cuando no hay NINGUNA, es la de
++ * draw101, que arma el PDF sin depender de ningún controlador (ver `html-a-pdf`
++ * en electron/main.js). */
++const PDF_DE_DRAW101 = "__PDF101__";
++
++async function listaDeImpresoras() {
+   let impresoras = [];
+   try { impresoras = await window.t101.impresoras(); } catch (_) {}
++  const esPDF = (n) => /pdf/i.test(n || "");
++  // No se les pone ninguna marca de «es de PDF»: se detectan POR EL NOMBRE, así
++  // que la marca siempre caía en una que ya decía PDF y la etiqueta terminaba
++  // diciendo «Adobe PDF · PDF». Se quitó el 15-dic al romper la prueba a
++  // propósito: la comprobación pasaba por el nombre, no por la marca.
++  const opciones = impresoras.map((i) => [
++    i.nombre,
++    i.nombre + (i.omision ? "  (predeterminada)" : ""),
++  ]);
++  if (window.t101 && window.t101.htmlAPDF && !impresoras.some((i) => esPDF(i.nombre))) {
++    opciones.push([PDF_DE_DRAW101, "PDF de draw101  · se abre al terminar"]);
++  }
++  const guardada = (estado.prefs && estado.prefs.impresora) || "";
++  const porOmision = impresoras.find((i) => i.omision);
++  const inicial = opciones.some((o) => o[0] === guardada) ? guardada
++                : porOmision ? porOmision.nombre
++                : opciones.length ? opciones[0][0] : "";
++  return { impresoras, opciones, inicial };
++}
+ 
+-  if (!impresoras.length) {
++async function cuadroDeImpresion(cuantas) {
++  const { impresoras, opciones: listaImp, inicial } = await listaDeImpresoras();
++
++  if (!listaImp.length) {
+     // No es un error del programa: es que la PC no tiene ninguna instalada, o
+     // que Windows todavía no las entrega. Se dice cuál de las dos cosas puede
+     // ser, en vez de un «no se pudo imprimir» que no ayuda.
+     const seguir = confirm(
+       "Windows no reporta ninguna impresora instalada en esta PC.\n\n" +
+       "¿Abrir de todos modos el cuadro de impresión de Windows? " +
+       "Desde ahí se puede elegir «Microsoft Print to PDF» o agregar una impresora.");
+     return seguir ? { deviceName: null, copias: 1 } : null;
+   }
+ 
+-  const guardada = (estado.prefs && estado.prefs.impresora) || "";
+-  const porOmision = impresoras.find((i) => i.omision);
+-  const inicial = impresoras.some((i) => i.nombre === guardada) ? guardada
+-                : porOmision ? porOmision.nombre : impresoras[0].nombre;
+-
+   const papelGuardado = (estado.prefs && estado.prefs.papel) || "HOJA";
+   const v = await Dialogo.abrir({
+     titulo: "Imprimir",
+     pista: `${cuantas} hoja(s) · sale la hoja con su marco y su pie, ` +
+            "centrada en el papel, no lo que se ve en pantalla.",
+     campos: [
+       { clave: "impresora", etiqueta: "Impresora", tipo: "lista", valor: inicial,
+-        opciones: impresoras.map((i) => [i.nombre,
+-          i.nombre + (i.omision ? "  (predeterminada)" : "")]),
++        opciones: listaImp,
+         pista: "Las instaladas en esta PC, las mismas que ve Windows." },
+       { clave: "papel", etiqueta: "Tamaño de papel", tipo: "lista", valor: papelGuardado,
+         opciones: [["HOJA", "Como la hoja"], ...Object.entries(PAPELES).map(([k, p]) => [k, p.et])],
+         pista: "Centrado en el papel (no en los márgenes). Si la hoja es más grande, se reduce para que quepa." },
+       { clave: "copias", etiqueta: "Copias", tipo: "numero", valor: 1 },
+@@ -1231,10 +1266,25 @@ Papel.imprimirEn = async function (elegido, indices, yaHechas = null) {
+       const svg = await (await fetch(`/api/papel/${i}/svg`)).text();
+       hojas.push({ ancho: h.ancho, alto: h.alto, svg });
+     }
+     const c = calcularImpresion(hojas[0].ancho, hojas[0].alto, elegido.papel);
+     const html = armarHTMLImpresion(hojas, elegido.papel);
++
++    // El PDF de draw101: el mismo HTML, pero lo arma Chromium y no una
++    // impresora. Es el camino que no depende de ningún controlador.
++    if (elegido.deviceName === PDF_DE_DRAW101) {
++      const r = await window.t101.htmlAPDF(html, {
++        anchoMM: c.papelAncho, altoMM: c.papelAlto, horizontal: c.horizontal,
++        nombre: "draw101",
++      });
++      if (!r || r.error) return avisar("No se pudo hacer el PDF: " + ((r && r.error) || "?"), true, 9000);
++      if (window.t101.abrirArchivo) window.t101.abrirArchivo(r.ruta);
++      avisar(`PDF listo: ${hojas.length} hoja(s).`);
++      Comandos.eco(`PDF de ${hojas.length} hoja(s) hecho y abierto.`, "bien");
++      return;
++    }
++
+     const fallo = await window.t101.imprimirHTML(html, {
+       deviceName: elegido.deviceName, copias: elegido.copias, color: elegido.color,
+       anchoMM: c.papelAncho, altoMM: c.papelAlto, horizontal: c.horizontal,
+     });
+     if (fallo === "cancelado") return Comandos.eco("Impresión cancelada.");
+@@ -1316,21 +1366,30 @@ Papel.imprimirVentanaDelModelo = async function () {
+   // 1 · El cuadro: hoja e impresora. LA HOJA ES EL PAPEL aquí, así que no hay
+   //     dos tamaños que puedan contradecirse como en una hoja de verdad (donde
+   //     se puede dibujar un A1 y mandarlo a un papel carta).
+   const hojas = Object.entries(Papel.PAPELES).map(([k, p]) => [k, p.et]);
+   const prefs = estado.prefs || {};
++  // Hasta la 0.27.2 esto era un campo PARA TECLEAR el nombre de la impresora a
++  // mano, y nunca pedía la lista. De ahí la queja de Mike del 15-dic («no me
++  // deja imprimir en un PDF que no sea con acrobat»): sin nombre escrito se
++  // mandaba `deviceName: null` y salía el cuadro de Windows.
++  const { opciones: listaImp, inicial } = await listaDeImpresoras();
+   const v = await Dialogo.abrir({
+     titulo: en ? "Print a window of the model" : "Imprimir una ventana del modelo",
+     pista: en
+       ? "Then draw the area you want. It fills the sheet, so the title block says S/E."
+       : "Luego traza sobre el dibujo el área que quieres. Llena la hoja, así que el rótulo dice S/E.",
+     campos: [
+       { clave: "formato", etiqueta: en ? "Sheet" : "Hoja", tipo: "lista",
+         valor: hojas.some((h) => h[0] === prefs.papel) ? prefs.papel : "A3",
+         opciones: hojas },
+-      { clave: "impresora", etiqueta: en ? "Printer" : "Impresora", tipo: "texto",
+-        valor: prefs.impresora || "" },
++      { clave: "impresora", etiqueta: en ? "Printer" : "Impresora",
++        tipo: listaImp.length ? "lista" : "texto",
++        valor: listaImp.length ? inicial : (prefs.impresora || ""),
++        opciones: listaImp,
++        pista: en ? "Installed on this PC, the same ones Windows sees."
++                  : "Las instaladas en esta PC, las mismas que ve Windows." },
+     ],
+     aceptar: en ? "Draw the window" : "Trazar la ventana",
+   });
+   if (!v) return Comandos.eco(en ? "Cancelled." : "Cancelado.");
