@@ -1,0 +1,602 @@
+diff --git a/core/contorno.py b/core/contorno.py
+new file mode 100644
+index 0000000..f0b8153
+--- /dev/null
++++ b/core/contorno.py
+@@ -0,0 +1,596 @@
++"""Encontrar el contorno de un área a partir de líneas sueltas.
++
++Mike, 15-dic-2026: «cuando hago hatch, quiero poder marcar el área con un grupo
++de líneas, solo dar click dentro del área creada por las líneas, o usar una
++polilinea cerrada».
++
++LO QUE HABÍA ANTES, Y POR QUÉ CAMBIÓ
++
++`ui/dibujar.js` traía escrito, como decisión, justo lo contrario:
++
++    «Se raya eligiendo el contorno, no picando dentro. Detectar el contorno a
++    partir de un clic interior exige rastrear islas y aristas sueltas, y en un
++    plano de obra medio dibujado eso falla más de lo que acierta.»
++
++La preocupación es cierta y no se ignora: se resuelve. Lo que hacía que
++«fallara más de lo que acertaba» era rellenar de más cuando el área no cerraba.
++Aquí eso no puede pasar, porque cuando no cierra NO se raya: se dice dónde está
++el hueco. Lo escogió Mike con botones el 15-dic, teniendo enfrente que rayar no
++modifica el dibujo y que por eso se podían haber cerrado los huecos solos.
++
++CÓMO FUNCIONA, EN CORTO
++
++Las líneas de un plano no forman un contorno: forman una maraña que se cruza.
++Para saber qué área encierra un punto hay que convertir esa maraña en un mapa
++de caras, y para eso los segmentos se parten en cada cruce. Después se tira un
++rayo desde el punto picado, se agarra la primera arista que cruza y se camina
++la cara por su borde, dando siempre la vuelta más cerrada. Lo que se recorre es
++el anillo.
++
++POR QUÉ UNA REJILLA Y NO «CADA SEGMENTO CONTRA CADA SEGMENTO»
++
++Un plano del taller trae ~21 mil entidades. Comparar todos contra todos son
++cientos de millones de parejas, y el programa se queda pensando. Con la rejilla
++sólo se comparan los que comparten celda, que en un plano son los vecinos de
++verdad.
++
++LOS ARCOS NO SE APLANAN
++
++Para encontrar la cara, un arco se parte en cuerdas. Pero cada cuerda se acuerda
++de qué arco salió y de qué pedazo del arco es, así que al armar el anillo las
++cuerdas seguidas del mismo arco se vuelven a juntar en un `bulge`. Si no, una
++puerta redondeada acabaría rayada como una cuadrada, y el contorno guardado
++tendría cien vértices en vez de dos. Es la misma regla que `core/unir.py`.
++"""
++
++from __future__ import annotations
++
++import math
++
++from .documento import Documento
++
++# Dos puntas se consideran la misma si están más cerca que esto, EN UNIDADES DEL
++# DIBUJO. No es «lo que se vea cerca»: es el error de redondeo de un DXF, no un
++# hueco de dibujo. Un hueco de verdad se reporta, no se cierra (decisión de
++# Mike, 15-dic-2026).
++TOL = 1e-7
++
++# Cuántas cuerdas por vuelta completa al partir un arco. 72 son 5° por cuerda:
++# suficiente para que el rayado no se note facetado, y el arco se rearma como
++# bulge de todos modos, así que esto no entra al dibujo.
++CUERDAS_POR_VUELTA = 72
++
++
++# --- 1 · de entidades a segmentos, sin perder de dónde salieron ------------ #
++
++def _cuerdas_de_arco(pr, i_prim):
++    """Un arco en cuerdas, cada una sabiendo de qué pedazo del arco es."""
++    cx, cy = pr["c"]
++    r = pr["r"]
++    a0 = math.radians(pr["a0"])
++    a1 = math.radians(pr["a1"])
++    barrido = a1 - a0
++    # Un círculo llega como a0=0, a1=360: barrido completo.
++    if abs(pr["a1"] - pr["a0"]) < 1e-9:
++        barrido = 2 * math.pi
++    while barrido <= 0:
++        barrido += 2 * math.pi
++    n = max(2, int(math.ceil(abs(barrido) / (2 * math.pi) * CUERDAS_POR_VUELTA)))
++    salida = []
++    for k in range(n):
++        t0, t1 = k / n, (k + 1) / n
++        a = a0 + barrido * t0
++        b = a0 + barrido * t1
++        salida.append({
++            "a": [cx + r * math.cos(a), cy + r * math.sin(a)],
++            "b": [cx + r * math.cos(b), cy + r * math.sin(b)],
++            "prim": i_prim, "t0": t0, "t1": t1,
++        })
++    return salida
++
++
++def segmentos_de(primitivas) -> tuple[list[dict], list[dict]]:
++    """Las primitivas como segmentos rectos, y las primitivas que los originan.
++
++    Cada segmento trae `prim` (índice en la lista devuelta) y `t0`/`t1` (qué
++    pedazo de esa primitiva es), que es lo que después permite rearmar un arco.
++    """
++    prims, segs = [], []
++    for pr in primitivas:
++        if pr.get("tipo") == "seg":
++            i = len(prims)
++            prims.append(pr)
++            segs.append({"a": list(pr["a"]), "b": list(pr["b"]),
++                         "prim": i, "t0": 0.0, "t1": 1.0})
++        elif pr.get("tipo") == "arco":
++            i = len(prims)
++            prims.append(pr)
++            segs.extend(_cuerdas_de_arco(pr, i))
++    return segs, prims
++
++
++# --- 2 · la rejilla -------------------------------------------------------- #
++
++def _rejilla(segs, celda):
++    """Qué segmentos caen en cada celda. La llave es (i, j) de la celda."""
++    malla: dict[tuple[int, int], list[int]] = {}
++    for k, s in enumerate(segs):
++        x0, x1 = sorted((s["a"][0], s["b"][0]))
++        y0, y1 = sorted((s["a"][1], s["b"][1]))
++        for i in range(int(math.floor(x0 / celda)), int(math.floor(x1 / celda)) + 1):
++            for j in range(int(math.floor(y0 / celda)), int(math.floor(y1 / celda)) + 1):
++                malla.setdefault((i, j), []).append(k)
++    return malla
++
++
++def _tamano_de_celda(segs) -> float:
++    """Una celda del tamaño del segmento típico: ni una celda por plano ni un
++    millón de celdas vacías."""
++    if not segs:
++        return 1.0
++    largos = [math.hypot(s["b"][0] - s["a"][0], s["b"][1] - s["a"][1]) for s in segs]
++    largos.sort()
++    tipico = largos[len(largos) // 2] or largos[-1] or 1.0
++    return max(tipico, 1e-9)
++
++
++# --- 3 · partir en los cruces ---------------------------------------------- #
++
++def _cruce(s1, s2):
++    """Dónde se cruzan dos segmentos, como (t en s1, u en s2), o None.
++
++    Sólo cruces propios o en punta: los paralelos encimados no se parten, que
++    es lo correcto para caminar caras (un tramo doble no abre ninguna cara
++    nueva) y además evita una cascada de puntos a la misma coordenada.
++    """
++    ax, ay = s1["a"]; bx, by = s1["b"]
++    cx, cy = s2["a"]; dx_, dy_ = s2["b"]
++    ex, ey = bx - ax, by - ay
++    fx, fy = dx_ - cx, dy_ - cy
++    den = ex * fy - ey * fx
++    if abs(den) < 1e-15:
++        return None
++    t = ((cx - ax) * fy - (cy - ay) * fx) / den
++    u = ((cx - ax) * ey - (cy - ay) * ex) / den
++    if -1e-9 <= t <= 1 + 1e-9 and -1e-9 <= u <= 1 + 1e-9:
++        return (min(max(t, 0.0), 1.0), min(max(u, 0.0), 1.0))
++    return None
++
++
++def partir(segs, celda=None) -> list[dict]:
++    """Los segmentos partidos en todos sus cruces."""
++    if not segs:
++        return []
++    celda = celda or _tamano_de_celda(segs)
++    malla = _rejilla(segs, celda)
++    cortes: list[set[float]] = [set() for _ in segs]
++    vistas = set()
++    for ks in malla.values():
++        for i_pos in range(len(ks)):
++            for j_pos in range(i_pos + 1, len(ks)):
++                i, j = ks[i_pos], ks[j_pos]
++                par = (i, j) if i < j else (j, i)
++                if par in vistas:
++                    continue
++                vistas.add(par)
++                # Dos cuerdas del mismo arco se tocan en la punta por
++                # construcción: partirlas ahí no agrega nada.
++                if segs[i]["prim"] == segs[j]["prim"]:
++                    continue
++                r = _cruce(segs[i], segs[j])
++                if r is None:
++                    continue
++                t, u = r
++                if 1e-9 < t < 1 - 1e-9:
++                    cortes[i].add(t)
++                if 1e-9 < u < 1 - 1e-9:
++                    cortes[j].add(u)
++    salida = []
++    for k, s in enumerate(segs):
++        ts = [0.0] + sorted(cortes[k]) + [1.0]
++        ax, ay = s["a"]; bx, by = s["b"]
++        for m in range(len(ts) - 1):
++            p, q = ts[m], ts[m + 1]
++            if q - p < 1e-12:
++                continue
++            salida.append({
++                "a": [ax + (bx - ax) * p, ay + (by - ay) * p],
++                "b": [ax + (bx - ax) * q, ay + (by - ay) * q],
++                "prim": s["prim"],
++                "t0": s["t0"] + (s["t1"] - s["t0"]) * p,
++                "t1": s["t0"] + (s["t1"] - s["t0"]) * q,
++            })
++    return salida
++
++
++# --- 4 · el grafo y el caminado de caras ----------------------------------- #
++
++def _nodo(indice, p, tol):
++    """El id del nodo en `p`, creándolo si es nuevo. Junta puntas que coinciden.
++
++    Se busca en las nueve celdas vecinas y no sólo en la propia: dos puntas a
++    una millonésima de distancia pueden caer en celdas distintas al redondear,
++    y entonces el contorno se partiría justo donde sí se tocaba.
++    """
++    k = (round(p[0] / tol), round(p[1] / tol))
++    for di in (-1, 0, 1):
++        for dj in (-1, 0, 1):
++            v = indice["mapa"].get((k[0] + di, k[1] + dj))
++            if v is not None:
++                return v
++    v = len(indice["pts"])
++    indice["mapa"][k] = v
++    indice["pts"].append([p[0], p[1]])
++    return v
++
++
++def grafo(segs, tol=TOL) -> dict:
++    """El mapa de caras: nodos, aristas dirigidas y, en cada nodo, sus salidas
++    ordenadas por ángulo."""
++    indice = {"mapa": {}, "pts": []}
++    aristas = []          # cada una: {de, a, seg, dir}
++    for k, s in enumerate(segs):
++        u = _nodo(indice, s["a"], tol)
++        v = _nodo(indice, s["b"], tol)
++        if u == v:
++            continue      # un segmento más corto que la tolerancia: no es arista
++        aristas.append({"de": u, "a": v, "seg": k, "dir": 1})
++        aristas.append({"de": v, "a": u, "seg": k, "dir": -1})
++    pts = indice["pts"]
++    salidas: dict[int, list[int]] = {}
++    for i, e in enumerate(aristas):
++        salidas.setdefault(e["de"], []).append(i)
++    for v, lista in salidas.items():
++        x0, y0 = pts[v]
++        lista.sort(key=lambda i: math.atan2(pts[aristas[i]["a"]][1] - y0,
++                                            pts[aristas[i]["a"]][0] - x0))
++    return {"pts": pts, "aristas": aristas, "salidas": salidas, "segs": segs}
++
++
++def _gemela(i):
++    """La misma arista al revés (van en parejas, par e impar)."""
++    return i ^ 1
++
++
++def siguiente_en_cara(g, i):
++    """La arista que sigue al caminar la cara que queda a la IZQUIERDA de `i`.
++
++    Se llega a `v` por `i`; se mira la arista de regreso (`v → u`) y se toma la
++    siguiente en sentido horario. Eso recorre la cara de la izquierda: las caras
++    cerradas salen antihorarias (área positiva) y la de afuera sale horaria
++    (área negativa). De esa diferencia de signo depende saber si el área cerraba
++    o no, así que conviene no tocarla.
++    """
++    v = g["aristas"][i]["a"]
++    lista = g["salidas"].get(v, [])
++    if not lista:
++        return None
++    reg = _gemela(i)
++    try:
++        pos = lista.index(reg)
++    except ValueError:
++        return None
++    return lista[(pos - 1) % len(lista)]
++
++
++def caminar_cara(g, i0, tope=200000):
++    """Las aristas de la cara a la izquierda de `i0`, en orden."""
++    ruta = [i0]
++    i = i0
++    for _ in range(tope):
++        j = siguiente_en_cara(g, i)
++        if j is None:
++            return None
++        if j == i0:
++            return ruta
++        ruta.append(j)
++        i = j
++    return None
++
++
++def _poligono(g, ruta) -> list[list[float]]:
++    return [list(g["pts"][g["aristas"][i]["de"]]) for i in ruta]
++
++
++def area(pol) -> float:
++    """Área con signo: positiva si va antihorario."""
++    s = 0.0
++    n = len(pol)
++    for i in range(n):
++        x1, y1 = pol[i]
++        x2, y2 = pol[(i + 1) % n]
++        s += x1 * y2 - x2 * y1
++    return s / 2.0
++
++
++def dentro(pol, p) -> bool:
++    """Si el punto cae dentro del polígono (regla par-impar)."""
++    x, y = p[0], p[1]
++    adentro = False
++    n = len(pol)
++    for i in range(n):
++        x1, y1 = pol[i]
++        x2, y2 = pol[(i + 1) % n]
++        if (y1 > y) != (y2 > y):
++            xc = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
++            if xc > x:
++                adentro = not adentro
++    return adentro
++
++
++# --- 5 · de un punto al anillo que lo encierra ----------------------------- #
++
++def _primera_cruzada(g, p):
++    """La arista que cruza primero un rayo hacia +X desde `p`, de cerca a lejos.
++
++    Devuelve los índices de las aristas candidatas ordenados por distancia: se
++    prueban en orden porque la primera puede pertenecer a un tramo suelto que no
++    encierra nada.
++    """
++    x, y = p[0], p[1]
++    hits = []
++    for i in range(0, len(g["aristas"]), 2):
++        e = g["aristas"][i]
++        x1, y1 = g["pts"][e["de"]]
++        x2, y2 = g["pts"][e["a"]]
++        if (y1 > y) == (y2 > y):
++            continue
++        xc = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
++        if xc > x:
++            hits.append((xc - x, i))
++    hits.sort()
++    return [i for _, i in hits]
++
++
++def _sueltas(g) -> list[list[float]]:
++    """Los nodos con una sola arista: las puntas sueltas, o sea los huecos."""
++    return [list(g["pts"][v]) for v, lista in g["salidas"].items() if len(lista) == 1]
++
++
++def anillo_que_encierra(g, p):
++    """La cara cerrada que contiene `p`, o por qué no la hay.
++
++    Devuelve (ruta_de_aristas, None) o (None, motivo), donde motivo es
++    {"que": "abierto", "sueltas": [[x,y], ...]} cuando las líneas no cierran.
++    """
++    candidatas = _primera_cruzada(g, p)
++    if not candidatas:
++        return None, {"que": "sin_lineas"}
++    for i in candidatas:
++        for arista in (i, _gemela(i)):
++            ruta = caminar_cara(g, arista)
++            if not ruta:
++                continue
++            pol = _poligono(g, ruta)
++            if len(pol) < 3 or area(pol) <= 0:
++                continue          # la cara de afuera va horaria: no encierra
++            if dentro(pol, p):
++                return ruta, None
++    # Aquí no se encontró cara cerrada que contenga el punto, y hay dos razones
++    # muy distintas que no se pueden confundir:
++    #
++    #   · hay puntas sueltas  → las líneas no cierran: eso es un hueco, y se
++    #     dice dónde está (Mike, 15-dic-2026);
++    #   · no hay ninguna      → la geometría sí cierra y el clic cayó AFUERA.
++    #
++    # Decir «no cierra» cuando el usuario picó fuera de un cuadrado perfecto lo
++    # mandaría a buscar un hueco que no existe. Se vio probando el 15-dic.
++    sueltas = _sueltas(g)
++    if not sueltas:
++        return None, {"que": "afuera"}
++    return None, {"que": "abierto", "sueltas": sueltas}
++
++
++# --- 6 · las islas de adentro ---------------------------------------------- #
++
++def _todas_las_caras(g, tope=20000):
++    """Todas las caras del mapa, sin repetir el mismo anillo en los dos sentidos.
++
++    Un anillo se recorre dos veces —una por cada lado— y las dos veces es la
++    misma figura. Se quedan una sola vez, por el conjunto de segmentos que usan.
++    """
++    vistas = set()
++    caras = []
++    for i0 in range(len(g["aristas"])):
++        if i0 in vistas:
++            continue
++        ruta = caminar_cara(g, i0)
++        if not ruta:
++            vistas.add(i0)
++            continue
++        vistas.update(ruta)
++        huella = frozenset(g["aristas"][i]["seg"] for i in ruta)
++        caras.append((huella, ruta))
++        if len(caras) > tope:
++            break
++    unicas, puestas = [], set()
++    for huella, ruta in caras:
++        if huella in puestas:
++            continue
++        puestas.add(huella)
++        unicas.append(ruta)
++    return unicas
++
++
++def islas_dentro(g, anillo) -> list[list[int]]:
++    """Las caras que quedan estrictamente dentro de `anillo`: las islas.
++
++    Se devuelven para rayarlas como hueco. Con la regla par-impar que ya usa
++    `core/rayado.py`, una isla dentro de otra se vuelve a rayar sola, que es lo
++    que hace AutoCAD y lo que Mike escogió con botones (15-dic-2026: «dejarlo en
++    blanco»).
++    """
++    pol = _poligono(g, anillo)
++    suyos = set(g["aristas"][i]["seg"] for i in anillo)
++    salida = []
++    for ruta in _todas_las_caras(g):
++        segs_ruta = set(g["aristas"][i]["seg"] for i in ruta)
++        if segs_ruta & suyos:
++            continue                      # comparte borde con el anillo: no es isla
++        p2 = _poligono(g, ruta)
++        if len(p2) < 3 or abs(area(p2)) < 1e-12:
++            continue
++        # Basta un vértice: las caras no se cruzan entre sí.
++        if all(dentro(pol, q) for q in p2[:3]):
++            salida.append(ruta)
++    return salida
++
++
++# --- 7 · del anillo a la ruta que el rayado entiende ----------------------- #
++
++def _barrido_de(pr) -> float:
++    """El barrido total del arco, en radianes y con signo (antihorario +)."""
++    if abs(pr["a1"] - pr["a0"]) < 1e-9:
++        return 2 * math.pi
++    b = math.radians(pr["a1"] - pr["a0"])
++    while b <= 0:
++        b += 2 * math.pi
++    return b
++
++
++def ruta_de_anillo(g, anillo, prims) -> list[list[float]]:
++    """El anillo como ruta de rayado: [[x, y, bulge], ...].
++
++    Los pedazos seguidos del mismo arco se vuelven a juntar en un bulge, para
++    que una puerta redondeada no acabe rayada como cuadrada y para que el
++    contorno guardado tenga dos vértices y no cien.
++    """
++    # Cada arista del anillo, como (primitiva, t de entrada, t de salida, punto inicial)
++    tramos = []
++    for i in anillo:
++        e = g["aristas"][i]
++        s = g["segs"][e["seg"]]
++        pr = prims[s["prim"]]
++        if e["dir"] == 1:
++            ta, tb = s["t0"], s["t1"]
++        else:
++            ta, tb = s["t1"], s["t0"]
++        tramos.append({"prim": s["prim"], "arco": pr.get("tipo") == "arco",
++                       "ta": ta, "tb": tb, "p": list(g["pts"][e["de"]])})
++    # El anillo es un CICLO, así que el arco puede empezar a media lista y
++    # terminar al principio. Si se agrupa sin más, ese arco sale partido en dos
++    # —se vio el 15-dic con un medio disco: tres vértices y los bulges 0.767 y
++    # 0.132 en vez de uno solo— así que primero se rota la lista hasta un corte
++    # de verdad: donde cambia la primitiva o el parámetro no continúa.
++    def _corta(i):
++        a, b = tramos[i - 1], tramos[i]
++        if not (a["arco"] and b["arco"]):
++            return True
++        return a["prim"] != b["prim"] or abs(a["tb"] - b["ta"]) > 1e-9
++
++    corte = next((i for i in range(len(tramos)) if _corta(i)), None)
++    if corte:
++        tramos = tramos[corte:] + tramos[:corte]
++
++    # Juntar los seguidos del mismo arco cuyo parámetro continúa
++    juntos = []
++    for t in tramos:
++        if (juntos and t["arco"] and juntos[-1]["arco"]
++                and juntos[-1]["prim"] == t["prim"]
++                and abs(juntos[-1]["tb"] - t["ta"]) < 1e-9):
++            juntos[-1]["tb"] = t["tb"]
++            continue
++        juntos.append(dict(t))
++    # Un anillo que da toda la vuelta a un mismo arco (un círculo) queda como un
++    # solo tramo: se parte en dos medios, que es como el DXF guarda un contorno
++    # circular y lo que `core/rayado._teselar` ya sabe leer.
++    if len(juntos) == 1 and juntos[0]["arco"]:
++        t = juntos[0]
++        medio = (t["ta"] + t["tb"]) / 2.0
++        pr = prims[t["prim"]]
++        bar = _barrido_de(pr)
++        a0 = math.radians(pr["a0"])
++        pm = [pr["c"][0] + pr["r"] * math.cos(a0 + bar * medio),
++              pr["c"][1] + pr["r"] * math.sin(a0 + bar * medio)]
++        juntos = [{"prim": t["prim"], "arco": True, "ta": t["ta"], "tb": medio, "p": t["p"]},
++                  {"prim": t["prim"], "arco": True, "ta": medio, "tb": t["tb"], "p": pm}]
++    ruta = []
++    for t in juntos:
++        b = 0.0
++        if t["arco"]:
++            pr = prims[t["prim"]]
++            barrido = _barrido_de(pr) * (t["tb"] - t["ta"])
++            b = math.tan(barrido / 4.0)
++        ruta.append([t["p"][0], t["p"][1], b])
++    # El anillo es un ciclo: por dónde empieza da igual para rayarlo, pero NO da
++    # igual para el usuario. Picando adentro, el recorrido arranca donde pegó el
++    # rayo; eligiendo las líneas, donde haya quedado la cara más grande. Sin
++    # fijarlo, rayar la misma área de dos maneras guardaría dos contornos que se
++    # ven distintos al editarlos y dan diferencias falsas al comparar archivos.
++    # Se arranca siempre en el vértice de más abajo a la izquierda. El bulge
++    # viaja con su vértice porque pertenece al tramo que SALE de él, así que
++    # rotar la lista no lo despega de su tramo.
++    if len(ruta) > 2:
++        i0 = min(range(len(ruta)), key=lambda i: (ruta[i][0], ruta[i][1]))
++        ruta = ruta[i0:] + ruta[:i0]
++    return ruta
++
++
++# --- 8 · las dos puertas que usa el comando -------------------------------- #
++
++def _de_primitivas(prims_entrada, punto=None) -> dict:
++    """El contorno a partir de una bolsa de primitivas.
++
++    Con `punto`, el anillo es el que encierra ese punto. Sin él, es la cara
++    cerrada más grande de lo que se le dio, que es lo que uno quiere al
++    seleccionar un grupo de líneas: el borde de afuera.
++    """
++    segs, prims = segmentos_de(prims_entrada)
++    if not segs:
++        return {"error": "sin_lineas"}
++    g = grafo(partir(segs))
++    if punto is not None:
++        anillo, motivo = anillo_que_encierra(g, punto)
++        if anillo is None:
++            return {"error": motivo["que"], "sueltas": motivo.get("sueltas", [])}
++    else:
++        cerradas = []
++        for ruta in _todas_las_caras(g):
++            pol = _poligono(g, ruta)
++            if len(pol) >= 3 and area(pol) > 1e-12:
++                cerradas.append((area(pol), ruta))
++        if not cerradas:
++            return {"error": "abierto", "sueltas": _sueltas(g)}
++        cerradas.sort(key=lambda x: -x[0])
++        anillo = cerradas[0][1]
++    islas = islas_dentro(g, anillo)
++    rutas = [ruta_de_anillo(g, anillo, prims)]
++    rutas += [ruta_de_anillo(g, i, prims) for i in islas]
++    pol = _poligono(g, anillo)
++    return {"rutas": rutas, "islas": len(islas), "area": abs(area(pol))}
++
++
++def de_ids(doc: Documento, ids, espacio: str = "") -> dict:
++    """Caso «marco el área con un grupo de líneas»: el contorno de lo elegido."""
++    from . import geometria
++    prims = []
++    for i in dict.fromkeys(ids):
++        e = doc.entidades.get(i)
++        if e is not None:
++            prims.extend(geometria.primitivas_de(doc, e))
++    return _de_primitivas(prims)
++
++
++def de_punto(doc: Documento, punto, espacio: str = "", radio: float | None = None) -> dict:
++    """Caso «sólo doy clic dentro del área»: el contorno que encierra el punto.
++
++    `radio` recorta a las primitivas de alrededor. No es por velocidad nada más:
++    un plano trae marcos, rótulos y cuadros de otros planos, y la cara que
++    encierra un punto nunca necesita el plano entero. Si no se da, se toma todo
++    lo visible.
++    """
++    from . import geometria
++    prims = geometria.indice(doc, espacio)
++    if radio:
++        x, y = punto[0], punto[1]
++        cerca = []
++        for pr in prims:
++            if pr.get("tipo") == "seg":
++                if (min(pr["a"][0], pr["b"][0]) <= x + radio and max(pr["a"][0], pr["b"][0]) >= x - radio
++                        and min(pr["a"][1], pr["b"][1]) <= y + radio and max(pr["a"][1], pr["b"][1]) >= y - radio):
++                    cerca.append(pr)
++            elif pr.get("tipo") == "arco":
++                if (abs(pr["c"][0] - x) <= radio + pr["r"] and abs(pr["c"][1] - y) <= radio + pr["r"]):
++                    cerca.append(pr)
++        prims = cerca
++    return _de_primitivas(prims, punto)
